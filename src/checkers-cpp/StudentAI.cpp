@@ -1,5 +1,7 @@
 #include "StudentAI.h"
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 
@@ -75,96 +77,137 @@ double Evaluator::evaluate_mobility() { return 0.0; }
 double Evaluator::evaluate_piece_safety() { return 0.0; }
 double Evaluator::evaluate_king_potential() { return 0.0; }
 
+MCTSNode::MCTSNode(const Move& move, MCTSNode* parent, int player)
+    : move(move), parent(parent), player(player), expanded(false),
+      visits(0), wins(0.0) {}
+
+double MCTSNode::uct(double exploration) const {
+    // Exploitation (average reward) + exploration (bonus for rarely visited nodes)
+    return wins / visits +
+           exploration * sqrt(log(static_cast<double>(parent->visits)) / visits);
+}
+
 SearchEngine::SearchEngine(GameState& game_state, Evaluator& evaluator,
                            PositionCache& position_cache, int color)
     : game_state(game_state), evaluator(evaluator),
-      position_cache(position_cache), color(color), node_count(0) {
+      position_cache(position_cache), color(color), node_count(0),
+      time_limit(1.0), exploration(1.4), rollout_limit(30) {
     opponent[1] = 2;
     opponent[2] = 1;
 }
 
-double SearchEngine::alpha_beta(int player, int depth, double alpha, double beta) {
-    // alpha beta
-    ++node_count;
-    if (depth <= 0) {
-        return evaluator.deep_evaluate();
-    }
-    if (player == color) {
-        return maximize(player, depth, alpha, beta);
-    }
-    return minimize(player, depth, alpha, beta);
-}
-
-double SearchEngine::maximize(int player, int depth, double alpha, double beta) {
-    // Searches for the highest score from the AI's perspective.
-    vector<Move> moves = order_moves(game_state.get_possible_moves(player));
-    if (moves.empty()) {
-        return evaluator.deep_evaluate();
-    }
-    double max_eval = -numeric_limits<double>::infinity();
-    for (const Move& move : moves) {
-        game_state.make_move(move, player);
-        double score = minmax(opponent[player], alpha, beta, depth - 1);
-        game_state.undo_move();
-        max_eval = max(max_eval, score);
-        alpha = max(alpha, score);
-        if (beta <= alpha) {
-            break;
-        }
-    }
-    return max_eval;
-}
-
-double SearchEngine::minimize(int player, int depth, double alpha, double beta) {
-    // Searches for the lowest score from the AI's perspective.
-    vector<Move> moves = order_moves(game_state.get_possible_moves(player));
-    if (moves.empty()) {
-        return evaluator.deep_evaluate();
-    }
-    double min_eval = numeric_limits<double>::infinity();
-    for (const Move& move : moves) {
-        game_state.make_move(move, player);
-        double score = minmax(opponent[player], alpha, beta, depth - 1);
-        game_state.undo_move();
-        min_eval = min(min_eval, score);
-        beta = min(beta, score);
-        if (beta <= alpha) {
-            break;
-        }
-    }
-    return min_eval;
-}
-
-pair<Move, double> SearchEngine::search_root(int depth, bool& found_move) {
-    // Retained core recursive minimax logic from StudentAI.get_move()
+pair<Move, double> SearchEngine::search_root(bool& found_move) {
+    // MCTS: repeat selection, expansion, simulation, backpropagation until time runs out
     node_count = 0;
-    vector<vector<Move>> moves = game_state.get_possible_moves(color);
-    double best_score = -numeric_limits<double>::infinity();
-    vector<Move> best_moves;
-    double alpha = -numeric_limits<double>::infinity();
-    double beta = numeric_limits<double>::infinity();
-    for (const vector<Move>& piece_moves : moves) {
-        for (const Move& move : piece_moves) {
-            game_state.make_move(move, color);
-            double score = minmax(opponent[color], alpha, beta, depth - 1);
+    // Root is the position after the opponent's last move, so the opponent "moved into" it
+    MCTSNode root(Move(), nullptr, opponent[color]);
+    auto start = chrono::steady_clock::now();
+
+    while (chrono::duration<double>(chrono::steady_clock::now() - start).count() < time_limit) {
+        ++node_count;
+        int moves_made = 0;
+        MCTSNode* node = select(&root, moves_made);
+        node = expand(node, moves_made);
+        double result = rollout(opponent[node->player]);
+        backpropagate(node, result);
+        // Return the board to the real position
+        for (int i = 0; i < moves_made; ++i) {
             game_state.undo_move();
-            if (score > best_score) {
-                best_score = score;
-                best_moves = {move};
-            } else if (score == best_score) {
-                best_moves.push_back(move);
-            }
+        }
+        // Only one legal move: no need to keep searching
+        if (root.expanded && root.untried.empty() && root.children.size() == 1) {
+            break;
         }
     }
-    if (best_moves.empty()) {
+
+    // Choose the most-visited child (more robust than highest average)
+    MCTSNode* best = nullptr;
+    for (auto& child : root.children) {
+        if (best == nullptr || child->visits > best->visits) {
+            best = child.get();
+        }
+    }
+    if (best == nullptr) {
         found_move = false;
-        return {Move(), best_score};
+        return {Move(), 0.0};
     }
     found_move = true;
-    return {best_moves[rand() % best_moves.size()], best_score};
+    return {best->move, best->wins / best->visits};
 }
 
-// Improve pruning possiblity by ordering moves based on cheap evaluation/heuristics
+MCTSNode* SearchEngine::select(MCTSNode* node, int& moves_made) {
+    // Walk down while the node is fully expanded, picking the best UCT child
+    while (node->expanded && node->untried.empty() && !node->children.empty()) {
+        MCTSNode* best = nullptr;
+        double best_score = -numeric_limits<double>::infinity();
+        for (auto& child : node->children) {
+            double score = child->uct(exploration);
+            if (score > best_score) {
+                best_score = score;
+                best = child.get();
+            }
+        }
+        node = best;
+        game_state.make_move(node->move, node->player);
+        ++moves_made;
+    }
+    return node;
+}
+
+MCTSNode* SearchEngine::expand(MCTSNode* node, int& moves_made) {
+    // Add one new child for an untried move
+    int to_move = opponent[node->player];
+    if (!node->expanded) {
+        node->untried = order_moves(game_state.get_possible_moves(to_move));
+        node->expanded = true;
+    }
+    if (node->untried.empty()) {
+        return node; // terminal position
+    }
+    int index = rand() % node->untried.size();
+    Move move = node->untried[index];
+    node->untried.erase(node->untried.begin() + index);
+    game_state.make_move(move, to_move);
+    ++moves_made;
+    node->children.push_back(unique_ptr<MCTSNode>(new MCTSNode(move, node, to_move)));
+    return node->children.back().get();
+}
+
+double SearchEngine::rollout(int player) {
+    // Play random moves, then score the position; returns a value in [0, 1] for `color`
+    int moves_made = 0;
+    double result = -1.0;
+    for (int step = 0; step < rollout_limit; ++step) {
+        vector<Move> moves = order_moves(game_state.get_possible_moves(player));
+        if (moves.empty()) {
+            // Side to move has no moves and loses
+            result = player == color ? 0.0 : 1.0;
+            break;
+        }
+        game_state.make_move(moves[rand() % moves.size()], player);
+        ++moves_made;
+        player = opponent[player];
+    }
+    if (result < 0.0) {
+        // Map material lead to (0, 1): equal = 0.5
+        result = 1.0 / (1.0 + exp(-evaluator.deep_evaluate()));
+    }
+    for (int i = 0; i < moves_made; ++i) {
+        game_state.undo_move();
+    }
+    return result;
+}
+
+void SearchEngine::backpropagate(MCTSNode* node, double result) {
+    // Credit each node from the perspective of the player who moved into it
+    while (node != nullptr) {
+        ++node->visits;
+        node->wins += node->player == color ? result : 1.0 - result;
+        node = node->parent;
+    }
+}
+
+// Improve search by ordering moves based on cheap evaluation/heuristics
 vector<Move> SearchEngine::order_moves(const vector<vector<Move>>& moves) {
     return flatten_moves(moves);
 }
@@ -178,18 +221,6 @@ vector<Move> SearchEngine::flatten_moves(const vector<vector<Move>>& moves) {
     return flattened;
 }
 
-double SearchEngine::minmax(int player, double alpha, double beta, int depth) {
-    // max or min
-    ++node_count;
-    if (depth <= 0) {
-        return evaluator.evaluate();
-    }
-    if (player == color) {
-        return maximize(player, depth, alpha, beta);
-    }
-    return minimize(player, depth, alpha, beta);
-}
-
 IterativeDeepening::IterativeDeepening(SearchEngine& search_engine, int max_depth)
     : search_engine(search_engine), max_depth(max_depth), current_depth(0),
       has_best_move(false), best_score(-numeric_limits<double>::infinity()) {}
@@ -199,14 +230,13 @@ pair<Move, double> IterativeDeepening::search(int max_depth, bool& found_move) {
     this->max_depth = max_depth;
     current_depth = max_depth;
 
-    // Pass through to search root, which is the same logic as previous get_move() core loop
-    auto result = search_engine.search_root(max_depth, found_move);
+    // Pass through to the MCTS search root
+    auto result = search_engine.search_root(found_move);
     best_move = result.first;
     best_score = result.second;
     has_best_move = found_move;
 
     // Stores the best move and scores for depths (pass through for now)
-    // Useful for ordering nodes in future searches to improve pruning efficiency.
     search_history.push_back({current_depth, {best_move, best_score}});
     return result;
 }
@@ -223,13 +253,14 @@ BetterBoard::BetterBoard(int col, int row, Board* source) : col(col), row(row) {
 
 void BetterBoard::to_board(Board& source) {
     // Convert Board to BetterBoard
+    (void)source;
 }
 
 BoardOptimized::BoardOptimized(int col, int row, int p) : col(col), row(row), p(p) {}
 
 StudentAI::StudentAI(int col, int row, int p)
     : AI(col, row, p), board(col, row, p), game_state(col, row, p), color(2),
-      opponent{0, 2, 1}, depth(4), evaluator(game_state, color),
+      opponent{0, 2, 1}, depth(8), evaluator(game_state, color),
       search_engine(game_state, evaluator, position_cache, color),
       iterative_deepening(search_engine, depth) {
     board.initializeGame();

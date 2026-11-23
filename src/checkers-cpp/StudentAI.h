@@ -3,6 +3,7 @@
 #include "AI.h"
 #include "Board.h"
 #include <utility>
+#include <memory>
 
 #pragma once
 
@@ -47,6 +48,19 @@ public:
     double evaluate_king_potential();
 };
 
+struct MCTSNode {
+    Move move;                                  // move that led to this node
+    MCTSNode* parent;
+    int player;                                 // player who made move
+    vector<unique_ptr<MCTSNode>> children;
+    vector<Move> untried;                       // legal moves not yet expanded
+    bool expanded;                              // true once untried has been filled
+    int visits;
+    double wins;                                // total reward from players perspective
+    MCTSNode(const Move& move, MCTSNode* parent, int player);
+    double uct(double exploration) const;
+};
+
 class SearchEngine {
 public:
     GameState& game_state;
@@ -54,18 +68,21 @@ public:
     PositionCache& position_cache;
     int color;
     int opponent[3];
-    int node_count;
+    int node_count;                             // MCTS iterations in the last search
+    double time_limit;                          // seconds per move
+    double exploration;                         // UCT exploration constant
+    int rollout_limit;                          // max moves per rollout before evaluating
     SearchEngine(GameState& game_state, Evaluator& evaluator,
                  PositionCache& position_cache, int color);
-    double alpha_beta(int player, int depth, double alpha, double beta);
-    double maximize(int player, int depth, double alpha, double beta);
-    double minimize(int player, int depth, double alpha, double beta);
-    pair<Move, double> search_root(int depth, bool& found_move);
-    // Improve pruning possiblity by ordering moves based on cheap evaluation/heuristics
+    pair<Move, double> search_root(bool& found_move);
+    MCTSNode* select(MCTSNode* node, int& moves_made);
+    MCTSNode* expand(MCTSNode* node, int& moves_made);
+    double rollout(int player);
+    void backpropagate(MCTSNode* node, double result);
+    // Improve search by ordering moves based on cheap evaluation/heuristics
     vector<Move> order_moves(const vector<vector<Move>>& moves);
     // Convert moves to a list for easier sorting (order_moves)
     vector<Move> flatten_moves(const vector<vector<Move>>& moves);
-    double minmax(int player, double alpha, double beta, int depth);
 };
 
 class IterativeDeepening {
