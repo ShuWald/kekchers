@@ -29,12 +29,239 @@ int directionCount(char side, bool king) {
     return king ? 4 : 2;
 }
 
+std::uint64_t mixZobrist(std::uint64_t value) {
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
+
+unsigned int countBits(BoardOptimized::Mask mask) {
+    unsigned int count = 0;
+    while (mask) {
+        mask &= mask - 1;
+        ++count;
+    }
+    return count;
+}
+
+BoardOptimized::Mask piecesForSide(
+    const BoardOptimized& board, char side) {
+    return side == 'B' ? board.black() : board.white();
+}
+
+double perspectiveScore(char side, int color, double score) {
+    const char ownSide = color == 1 ? 'B' : 'W';
+    return side == ownSide ? score : -score;
+}
+
+double materialScore(const BoardOptimized& board, int color) {
+    const BoardOptimized::Mask kings = board.kings_;
+    const BoardOptimized::Mask own = piecesForSide(board, color == 1 ? 'B' : 'W');
+    const BoardOptimized::Mask opposing =
+        piecesForSide(board, color == 1 ? 'W' : 'B');
+    const double ownValue =
+        countBits(own & ~kings) + 2.0 * countBits(own & kings);
+    const double opposingValue =
+        countBits(opposing & ~kings) + 2.0 * countBits(opposing & kings);
+    return ownValue - opposingValue;
+}
+
+bool hasLegalMoves(const BoardOptimized& board, char side) {
+    return board.allPossibleMoves(board.kings_, 0, side) != 0;
+}
+
+bool terminalScore(
+    const BoardOptimized& board, int tieCount, int tieMax, int color,
+    double& score) {
+    if (tieCount >= tieMax) {
+        score = 0.0;
+        return true;
+    }
+    const bool blackCanMove = hasLegalMoves(board, 'B');
+    const bool whiteCanMove = hasLegalMoves(board, 'W');
+    if (blackCanMove && whiteCanMove) {
+        return false;
+    }
+    if (!blackCanMove && !whiteCanMove) {
+        score = 0.0;
+        return true;
+    }
+    const char winner = blackCanMove ? 'B' : 'W';
+    score = perspectiveScore(winner, color, 1000.0);
+    return true;
+}
+
+double winScore(const BoardOptimized& board, int tieCount, int tieMax, int color) {
+    double score = 0.0;
+    terminalScore(board, tieCount, tieMax, color, score);
+    return score;
+}
+
+double advancementScore(const BoardOptimized& board, int color) {
+    const int lastRow = board.rows() - 1;
+    if (lastRow == 0) {
+        return 0.0;
+    }
+
+    double score = 0.0;
+    for (const BoardOptimized::Square& square : board.coord()) {
+        const BoardOptimized::Mask squareBit = board.bit(square.row, square.col);
+        const bool isKing = (board.kings_ & squareBit) != 0;
+        if (isKing) {
+            continue;
+        }
+        if (board.black() & squareBit) {
+            score += perspectiveScore(
+                'B', color, static_cast<double>(square.row) / lastRow);
+        } else if (board.white() & squareBit) {
+            score += perspectiveScore(
+                'W', color, static_cast<double>(lastRow - square.row) / lastRow);
+        }
+    }
+    return score;
+}
+
+std::array<BoardOptimized::Mask, 3> centerMasks(
+    const BoardOptimized& board) {
+    std::array<BoardOptimized::Mask, 3> masks = {{0, 0, 0}};
+    const int baseRows = board.rows() % 2 == 0 ? 2 : 1;
+    const int baseCols = board.cols() % 2 == 0 ? 2 : 1;
+
+    for (int tier = 0; tier < 3; ++tier) {
+        const int height = std::min(board.rows(), baseRows + tier * 2);
+        const int width = std::min(board.cols(), baseCols + tier * 2);
+        const int firstRow = (board.rows() - height) / 2;
+        const int firstCol = (board.cols() - width) / 2;
+        for (const BoardOptimized::Square& square : board.coord()) {
+            if (square.row >= firstRow && square.row < firstRow + height &&
+                square.col >= firstCol && square.col < firstCol + width) {
+                masks[tier] |= board.bit(square.row, square.col);
+            }
+        }
+        if (tier > 0) {
+            BoardOptimized::Mask inner = 0;
+            for (int previous = 0; previous < tier; ++previous) {
+                inner |= masks[previous];
+            }
+            masks[tier] &= ~inner;
+        }
+    }
+    return masks;
+}
+
+double weightedOccupancy(
+    BoardOptimized::Mask pieces, BoardOptimized::Mask kings) {
+    return countBits(pieces & ~kings) + 1.5 * countBits(pieces & kings);
+}
+
+double centerControlScore(const BoardOptimized& board, int color) {
+    const std::array<BoardOptimized::Mask, 3> masks = centerMasks(board);
+    const double tierWeights[] = {3.0, 2.0, 1.0};
+    double score = 0.0;
+    for (int tier = 0; tier < 3; ++tier) {
+        const BoardOptimized::Mask zone = masks[tier];
+        const double own =
+            weightedOccupancy(piecesForSide(board, color == 1 ? 'B' : 'W') & zone,
+                              board.kings_);
+        const double opposing =
+            weightedOccupancy(piecesForSide(board, color == 1 ? 'W' : 'B') & zone,
+                              board.kings_);
+        score += tierWeights[tier] * (own - opposing);
+    }
+    return score;
+}
+
+double mobilityScore(const BoardOptimized& board, int color) {
+    const BoardOptimized::Mask ownMoves = board.allPossibleMoves(
+        board.kings_, 0, color == 1 ? 'B' : 'W');
+    const BoardOptimized::Mask opposingMoves = board.allPossibleMoves(
+        board.kings_, 0, color == 1 ? 'W' : 'B');
+    return static_cast<double>(countBits(ownMoves)) - countBits(opposingMoves);
+}
+
+double kingPotentialScore(const BoardOptimized& board, int color) {
+    const std::array<BoardOptimized::Mask, 3> masks = centerMasks(board);
+    const double tierWeights[] = {3.0, 2.0, 1.0};
+    double score = 0.0;
+    for (int tier = 0; tier < 3; ++tier) {
+        const BoardOptimized::Mask zone = masks[tier] & board.kings_;
+        score += tierWeights[tier] *
+                 (static_cast<double>(
+                      countBits(piecesForSide(board, color == 1 ? 'B' : 'W') & zone)) -
+                  countBits(piecesForSide(board, color == 1 ? 'W' : 'B') & zone));
+    }
+    return score;
+}
+
+double compositeScore(
+    const BoardOptimized& position, int tieCount, int tieMax, int color) {
+    double terminal = 0.0;
+    if (terminalScore(position, tieCount, tieMax, color, terminal)) {
+        return terminal;
+    }
+    return materialScore(position, color) +
+           0.25 * advancementScore(position, color) +
+           0.2 * centerControlScore(position, color) +
+           0.1 * mobilityScore(position, color) +
+           0.1 * kingPotentialScore(position, color);
+}
+
 } // namespace
+
+std::uint64_t PositionCache::hashPosition(
+    const BoardOptimized& board, int tieCount, int tieMax,
+    int perspective) const {
+    std::uint64_t hash = mixZobrist(
+        0x243f6a8885a308d3ULL ^
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(board.rows())) << 32) ^
+        static_cast<std::uint32_t>(board.cols()) ^
+        (static_cast<std::uint64_t>(board.parity()) << 48));
+    hash ^= mixZobrist(
+        0x13198a2e03707344ULL ^
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(tieCount)) << 32) ^
+        static_cast<std::uint32_t>(tieMax));
+    hash ^= mixZobrist(0xa4093822299f31d0ULL ^ static_cast<std::uint32_t>(perspective));
+
+    for (std::size_t square = 0; square < board.coord().size(); ++square) {
+        const BoardOptimized::Mask squareBit =
+            BoardOptimized::Mask(1) << square;
+        if (board.white() & squareBit) {
+            hash ^= mixZobrist(
+                0x082efa98ec4e6c89ULL + square * 4 +
+                ((board.kings_ & squareBit) ? 3 : 2));
+        }
+        if (board.black() & squareBit) {
+            hash ^= mixZobrist(
+                0x082efa98ec4e6c89ULL + square * 4 +
+                ((board.kings_ & squareBit) ? 1 : 0));
+        }
+    }
+    return hash;
+}
+
+bool PositionCache::lookup(
+    const BoardOptimized& board, int tieCount, int tieMax,
+    int perspective, double& score) const {
+    const auto entry =
+        evaluations_.find(hashPosition(board, tieCount, tieMax, perspective));
+    if (entry == evaluations_.end()) {
+        return false;
+    }
+    score = entry->second;
+    return true;
+}
+
+void PositionCache::store(
+    const BoardOptimized& board, int tieCount, int tieMax,
+    int perspective, double score) {
+    evaluations_[hashPosition(board, tieCount, tieMax, perspective)] = score;
+}
 
 BoardOptimized::BoardOptimized(int rows, int cols, int piecesPerSide, int parity)
     : crown_ends_chain(true), kings_(0), rows_(rows), cols_(cols), squares_(0),
       parity_(0), flipV_(false), mirror_(false), white_(0), black_(0), full_(0),
-      bitRow_(), bitCol_(), neighbor_(), crown_() {
+      neighbor_(), crown_() {
     if (rows <= 0 || cols <= 0) {
         throw std::invalid_argument("board dimensions must be positive");
     }
@@ -49,35 +276,11 @@ BoardOptimized::BoardOptimized(int rows, int cols, int piecesPerSide, int parity
     initializeBoard(piecesPerSide);
 }
 
-BoardOptimized BoardOptimized::fromPieces(
-    int rows, int cols, const std::vector<Piece>& pieces, int parity) {
-    BoardOptimized board(rows, cols, 0, parity);
-    for (const Piece& piece : pieces) {
-        if (piece.color != 'W' && piece.color != 'B') {
-            throw std::invalid_argument("piece color must be W or B");
-        }
-        const Mask pieceBit = board.bit(piece.row, piece.col);
-        if ((board.white_ | board.black_) & pieceBit) {
-            throw std::invalid_argument("two pieces occupy the same square");
-        }
-        if (piece.color == 'W') {
-            board.white_ |= pieceBit;
-        } else {
-            board.black_ |= pieceBit;
-        }
-        if (piece.king) {
-            board.kings_ |= pieceBit;
-        }
-    }
-    return board;
-}
-
 int BoardOptimized::rows() const { return rows_; }
 int BoardOptimized::cols() const { return cols_; }
 int BoardOptimized::parity() const { return parity_; }
 BoardOptimized::Mask BoardOptimized::white() const { return white_; }
 BoardOptimized::Mask BoardOptimized::black() const { return black_; }
-BoardOptimized::Mask BoardOptimized::full() const { return full_; }
 
 const std::vector<BoardOptimized::Square>& BoardOptimized::coord() const {
     return coord_;
@@ -92,29 +295,6 @@ BoardOptimized::Mask BoardOptimized::bit(int row, int col) const {
         throw std::invalid_argument("square is not playable");
     }
     return Mask(1) << index;
-}
-
-std::pair<BoardOptimized::Mask, BoardOptimized::Mask>
-BoardOptimized::edgeMasks() const {
-    Mask left = 0;
-    Mask right = 0;
-    for (int square = 0; square < squares_; ++square) {
-        if (bitCol_[square] == 0) {
-            left |= Mask(1) << square;
-        }
-        if (bitCol_[square] == cols_ - 1) {
-            right |= Mask(1) << square;
-        }
-    }
-    return std::make_pair(left, right);
-}
-
-BoardOptimized::Mask BoardOptimized::movement(Mask pieces, bool king) const {
-    Mask destinations = shiftBitLayout(pieces, -1);
-    if (king) {
-        destinations |= shiftBitLayout(pieces, 1);
-    }
-    return destinations;
 }
 
 BoardOptimized::Mask BoardOptimized::captureLandings(
@@ -215,28 +395,28 @@ BoardOptimized::MoveGroups BoardOptimized::getAllPossibleMoves(
             if (!(jumpers & sourceBit)) {
                 continue;
             }
-            std::vector<int> path(1, source);
-            std::vector<std::vector<int>> paths;
+            std::vector<std::uint8_t> path(1, static_cast<std::uint8_t>(source));
+            std::vector<std::vector<std::uint8_t>> paths;
             captureChains(
                 source, (kingPieces & sourceBit) != 0, opposing,
                 occupied & ~sourceBit, path, paths, side);
-            std::vector<Move> group;
+            std::vector<CompactMove> group;
             group.reserve(paths.size());
-            for (const std::vector<int>& squares : paths) {
-                group.push_back(makeMove(squares));
+            for (const std::vector<std::uint8_t>& squares : paths) {
+                group.push_back(CompactMove{squares});
             }
             groups.push_back(std::move(group));
         } else {
-            std::vector<Move> group;
+            std::vector<CompactMove> group;
             const bool isKing = (kingPieces & sourceBit) != 0;
             const std::array<int, 4>& order = directionOrder(side);
             for (int i = 0; i < directionCount(side, isKing); ++i) {
                 const int target = neighbor_[order[i]][source];
                 if (target >= 0 && !(occupied & (Mask(1) << target))) {
-                    std::vector<int> path;
-                    path.push_back(source);
-                    path.push_back(target);
-                    group.push_back(makeMove(path));
+                    std::vector<std::uint8_t> path;
+                    path.push_back(static_cast<std::uint8_t>(source));
+                    path.push_back(static_cast<std::uint8_t>(target));
+                    group.push_back(CompactMove{path});
                 }
             }
             if (!group.empty()) {
@@ -249,8 +429,9 @@ BoardOptimized::MoveGroups BoardOptimized::getAllPossibleMoves(
 
 int BoardOptimized::popLowest(Mask& mask) {
     int index = 0;
-    while ((mask & Mask(1)) == 0) {
-        mask >>= 1;
+    Mask remaining = mask;
+    while ((remaining & Mask(1)) == 0) {
+        remaining >>= 1;
         ++index;
     }
     mask &= mask - 1;
@@ -302,8 +483,6 @@ void BoardOptimized::initializeCoordinates() {
                 mirror_ ? cols_ - 1 - bitCol : bitCol};
             coord_.push_back(coordinate);
             index_[coordinate.row][coordinate.col] = square;
-            bitRow_[square] = bitRow;
-            bitCol_[square] = bitCol;
         }
     }
     if (static_cast<int>(coord_.size()) != squares_) {
@@ -348,38 +527,45 @@ void BoardOptimized::initializeBoard(int piecesPerSide) {
     if (piecesPerSide < 0) {
         throw std::invalid_argument("pieces per side cannot be negative");
     }
-    const int pieces = std::min(piecesPerSide * (cols_ / 2), squares_);
-    const Mask low = pieces == 64 ? ~Mask(0) : (Mask(1) << pieces) - 1;
-    const int shift = squares_ - pieces;
-    const Mask high = shift == 64 ? 0 : (low << shift) & full_;
-    white_ = flipV_ ? low : high;
-    const Mask black = flipV_ ? high : low;
-    black_ = black & ~white_;
-}
+    if (rows_ - 2 * piecesPerSide <= 0 ||
+        (cols_ * piecesPerSide) % 2 != 0) {
+        throw std::invalid_argument("invalid initial piece configuration");
+    }
 
-BoardOptimized::Mask BoardOptimized::shiftBitLayout(
-    Mask pieces, int rowDirection) const {
-    Mask result = 0;
-    while (pieces) {
-        const int source = popLowest(pieces);
-        const int targetRow = bitRow_[source] + rowDirection;
-        const int colDirections[] = {-1, 1};
-        for (int i = 0; i < 2; ++i) {
-            const int targetCol = bitCol_[source] + colDirections[i];
-            if (targetRow < 0 || targetRow >= rows_ ||
-                targetCol < 0 || targetCol >= cols_ ||
-                (targetRow + targetCol) % 2 != 0) {
-                continue;
+    const bool staggerBlack =
+        ((rows_ % 2 + piecesPerSide % 2) % 2) == 1;
+    for (int row = piecesPerSide; row >= 0; --row) {
+        const int firstCol = (piecesPerSide - row - 1) % 2;
+        for (int col = firstCol; col >= 0 && col < cols_; col += 2) {
+            const int whiteRow = rows_ - piecesPerSide + row;
+            if (whiteRow >= 0 && whiteRow < rows_ &&
+                index_[whiteRow][col] >= 0) {
+                white_ |= Mask(1) << index_[whiteRow][col];
             }
-            const int mappedRow = flipV_ ? rows_ - 1 - targetRow : targetRow;
-            const int mappedCol = mirror_ ? cols_ - 1 - targetCol : targetCol;
-            const int target = index_[mappedRow][mappedCol];
-            if (target >= 0) {
-                result |= Mask(1) << target;
+
+            if (!staggerBlack) {
+                if (index_[row][col] >= 0) {
+                    black_ |= Mask(1) << index_[row][col];
+                }
+            } else if (row % 2 == 1) {
+                if (col - 1 >= 0 && index_[row][col - 1] >= 0) {
+                    black_ |= Mask(1) << index_[row][col - 1];
+                }
+                if (col == cols_ - 2 && cols_ % 2 == 0 &&
+                    index_[row][cols_ - 1] >= 0) {
+                    black_ |= Mask(1) << index_[row][cols_ - 1];
+                }
+            } else {
+                if (col + 1 < cols_ && index_[row][col + 1] >= 0) {
+                    black_ |= Mask(1) << index_[row][col + 1];
+                }
+                if ((col == cols_ - 1 || col == cols_ - 2) &&
+                    piecesPerSide % 2 == 0 && index_[row][0] >= 0) {
+                    black_ |= Mask(1) << index_[row][0];
+                }
             }
         }
     }
-    return result;
 }
 
 std::pair<BoardOptimized::Mask, BoardOptimized::Mask>
@@ -397,19 +583,133 @@ BoardOptimized::Mask BoardOptimized::crownMask(char side) const {
     return crown_[side == 'W' ? 0 : 1];
 }
 
-Move BoardOptimized::makeMove(const std::vector<int>& path) const {
-    Move move;
-    move.seq.reserve(path.size());
-    for (int square : path) {
-        const Square& coordinate = coord_[square];
-        move.seq.push_back(Position(coordinate.row, coordinate.col));
+CompactMove BoardOptimized::toCompactMove(const Move& move) const {
+    if (move.seq.size() < 2) {
+        throw std::invalid_argument("move must contain at least two positions");
     }
-    return move;
+
+    CompactMove compact;
+    compact.path.reserve(move.seq.size());
+    for (const Position& position : move.seq) {
+        if (position.x < 0 || position.x >= rows_ ||
+            position.y < 0 || position.y >= cols_ ||
+            index_[position.x][position.y] < 0) {
+            throw std::invalid_argument("move contains a non-playable square");
+        }
+        compact.path.push_back(
+            static_cast<std::uint8_t>(index_[position.x][position.y]));
+    }
+    return compact;
+}
+
+Move BoardOptimized::toInstructorMove(const CompactMove& move) const {
+    Move converted;
+    converted.seq.reserve(move.path.size());
+    for (std::uint8_t square : move.path) {
+        if (square >= coord_.size()) {
+            throw std::invalid_argument("compact move contains an invalid square");
+        }
+        const Square& coordinate = coord_[square];
+        converted.seq.push_back(Position(coordinate.row, coordinate.col));
+    }
+    return converted;
+}
+
+BoardOptimized::Snapshot BoardOptimized::snapshot() const {
+    return {white_, black_, kings_};
+}
+
+void BoardOptimized::restore(const Snapshot& snapshot) {
+    white_ = snapshot.white;
+    black_ = snapshot.black;
+    kings_ = snapshot.kings;
+}
+
+bool BoardOptimized::applyMove(const CompactMove& move, char side) {
+    directionOrder(side);
+    if (move.path.size() < 2) {
+        throw std::invalid_argument("move must contain at least two squares");
+    }
+
+    Mask own = side == 'B' ? black_ : white_;
+    Mask opposing = side == 'B' ? white_ : black_;
+    Mask kings = kings_;
+    bool captured = false;
+
+    for (std::size_t step = 1; step < move.path.size(); ++step) {
+        const int source = move.path[step - 1];
+        const int target = move.path[step];
+        if (source >= squares_ || target >= squares_) {
+            throw std::invalid_argument("compact move contains an invalid square");
+        }
+
+        const Mask sourceBit = Mask(1) << source;
+        const Mask targetBit = Mask(1) << target;
+        if (!(own & sourceBit) || ((own | opposing) & targetBit)) {
+            throw std::invalid_argument("move source or destination is invalid");
+        }
+
+        const Square& from = coord_[source];
+        const Square& to = coord_[target];
+        const int rowDelta = to.row - from.row;
+        const int colDelta = to.col - from.col;
+        const int distance = std::abs(rowDelta);
+        const bool movingKing = (kings & sourceBit) != 0;
+        if (distance != std::abs(colDelta) ||
+            (distance != 1 && distance != 2)) {
+            throw std::invalid_argument("move must be a diagonal step or jump");
+        }
+        if (distance == 1) {
+            if (move.path.size() != 2 || captured ||
+                (!movingKing &&
+                 ((side == 'B' && rowDelta < 0) ||
+                  (side == 'W' && rowDelta > 0)))) {
+                throw std::invalid_argument("piece cannot make this step");
+            }
+        } else {
+            if (!movingKing &&
+                ((side == 'B' && rowDelta < 0) ||
+                 (side == 'W' && rowDelta > 0))) {
+                throw std::invalid_argument("piece cannot jump in this direction");
+            }
+            const int jumped = index_[(from.row + to.row) / 2]
+                                     [(from.col + to.col) / 2];
+            if (jumped < 0 || !(opposing & (Mask(1) << jumped))) {
+                throw std::invalid_argument("jump does not pass over an opponent");
+            }
+            opposing &= ~(Mask(1) << jumped);
+            kings &= ~(Mask(1) << jumped);
+            captured = true;
+        }
+
+        own &= ~sourceBit;
+        kings &= ~sourceBit;
+        const bool crowned =
+            !movingKing && (crownMask(side) & targetBit) != 0;
+        own |= targetBit;
+        if (movingKing || crowned) {
+            kings |= targetBit;
+        }
+        if (crowned && step + 1 < move.path.size()) {
+            throw std::invalid_argument("a move cannot continue after crowning");
+        }
+    }
+
+    if (side == 'B') {
+        black_ = own;
+        white_ = opposing;
+    } else {
+        white_ = own;
+        black_ = opposing;
+    }
+    kings_ = kings;
+    return captured;
 }
 
 void BoardOptimized::captureChains(
     int square, bool king, Mask enemies, Mask occupied,
-    std::vector<int>& path, std::vector<std::vector<int>>& output,
+    std::vector<std::uint8_t>& path,
+    std::vector<std::vector<std::uint8_t>>& output,
     char side) const {
     bool extended = false;
     const std::array<int, 4>& order = directionOrder(side);
@@ -425,7 +725,7 @@ void BoardOptimized::captureChains(
         }
 
         extended = true;
-        path.push_back(landing);
+        path.push_back(static_cast<std::uint8_t>(landing));
         const bool crowned =
             !king && (crownMask(side) & (Mask(1) << landing));
         if (crowned && crown_ends_chain) {
@@ -442,69 +742,105 @@ void BoardOptimized::captureChains(
     }
 }
 
-GameState::GameState(int col, int row, int p) : board(col, row, p) {
-    board.initializeGame();
+GameState::GameState(int col, int row, int p)
+    : board(row, col, p), tieCount(0), tieMax(40) {}
+
+BoardOptimized::MoveGroups GameState::get_possible_moves(int player) const {
+    const char side = player == 1 ? 'B' : 'W';
+    return board.getAllPossibleMoves(board.kings_, 0, side);
 }
 
-vector<vector<Move>> GameState::get_possible_moves(int player) {
-    return board.getAllPossibleMoves(player);
+void GameState::make_move(const CompactMove& move, int player) {
+    if (player != 1 && player != 2) {
+        throw std::invalid_argument("player must be 1 or 2");
+    }
+
+    undo_history.push_back({board.snapshot(), tieCount});
+    try {
+        const bool captured = board.applyMove(move, player == 1 ? 'B' : 'W');
+        tieCount = captured ? 0 : tieCount + 1;
+    } catch (...) {
+        undo_history.pop_back();
+        throw;
+    }
 }
 
 void GameState::make_move(const Move& move, int player) {
-    board.makeMove(move, player);
+    make_move(board.toCompactMove(move), player);
 }
 
 void GameState::undo_move() {
-    board.Undo();
+    if (undo_history.empty()) {
+        return;
+    }
+    const UndoState previous = undo_history.back();
+    board.restore(previous.board);
+    tieCount = previous.tieCount;
+    undo_history.pop_back();
 }
 
-Board& GameState::get_board() {
+const BoardOptimized& GameState::get_board() const {
     return board;
+}
+
+Move GameState::to_instructor_move(const CompactMove& move) const {
+    return board.toInstructorMove(move);
+}
+
+int GameState::get_tie_count() const {
+    return tieCount;
+}
+
+int GameState::get_tie_max() const {
+    return tieMax;
+}
+
+bool GameState::get_cached_evaluation(int perspective, double& score) const {
+    return position_cache.lookup(board, tieCount, tieMax, perspective, score);
+}
+
+void GameState::cache_evaluation(int perspective, double score) {
+    position_cache.store(board, tieCount, tieMax, perspective, score);
 }
 
 Evaluator::Evaluator(GameState& game_state, int color)
     : game_state(game_state), color(color) {}
 
 double Evaluator::evaluate() {
-    const string my_color = color == 1 ? "B" : "W";
-    double score = 0.0;
-    Board& current_board = game_state.get_board();
-    for (const auto& row : current_board.board) {
-        for (const Checker& checker : row) {
-            if (checker.color == ".") {
-                continue;
-            }
-            const double value = checker.isKing ? 2.0 : 1.0;
-            score += checker.color == my_color ? value : -value;
-        }
+    double optimizedScore = 0.0;
+    if (!game_state.get_cached_evaluation(color, optimizedScore)) {
+        optimizedScore = compositeScore(
+            game_state.get_board(), game_state.get_tie_count(),
+            game_state.get_tie_max(), color);
+        game_state.cache_evaluation(color, optimizedScore);
     }
-    return score;
-}
-
-double Evaluator::cheap_evaluate() {
-    return 0.0;
-}
-
-double Evaluator::deep_evaluate(double cheap_score) {
-    (void)cheap_score;
-    return evaluate();
+    return optimizedScore;
 }
 
 double Evaluator::evaluate_material() {
-    return 0.0;
+    return materialScore(game_state.get_board(), color);
 }
 
 double Evaluator::evaluate_win() {
-    return 0.0;
+    return winScore(
+        game_state.get_board(), game_state.get_tie_count(),
+        game_state.get_tie_max(), color);
 }
 
-double Evaluator::evaluate_advancement() { return 0.0; }
-double Evaluator::evaluate_center_control() { return 0.0; }
-double Evaluator::evaluate_mobility() { return 0.0; }
-double Evaluator::evaluate_piece_safety() { return 0.0; }
-double Evaluator::evaluate_king_potential() { return 0.0; }
+double Evaluator::evaluate_advancement() {
+    return advancementScore(game_state.get_board(), color);
+}
+double Evaluator::evaluate_center_control() {
+    return centerControlScore(game_state.get_board(), color);
+}
+double Evaluator::evaluate_mobility() {
+    return mobilityScore(game_state.get_board(), color);
+}
+double Evaluator::evaluate_king_potential() {
+    return kingPotentialScore(game_state.get_board(), color);
+}
 
-MCTSNode::MCTSNode(const Move& move, MCTSNode* parent, int player)
+MCTSNode::MCTSNode(const CompactMove& move, MCTSNode* parent, int player)
     : move(move), parent(parent), player(player), expanded(false),
       visits(0), wins(0.0) {}
 
@@ -514,17 +850,16 @@ double MCTSNode::uct(double exploration) const {
 }
 
 SearchEngine::SearchEngine(GameState& game_state, Evaluator& evaluator,
-                           PositionCache& position_cache, int color)
-    : game_state(game_state), evaluator(evaluator),
-      position_cache(position_cache), color(color), node_count(0),
-      time_limit(1.0), exploration(1.4), rollout_limit(30) {
+                           int color)
+    : game_state(game_state), evaluator(evaluator), color(color), node_count(0),
+      time_limit(3.0), exploration(1.4), rollout_limit(50) {
     opponent[1] = 2;
     opponent[2] = 1;
 }
 
-pair<Move, double> SearchEngine::search_root(bool& found_move) {
+pair<CompactMove, double> SearchEngine::search_root(bool& found_move) {
     node_count = 0;
-    MCTSNode root(Move(), nullptr, opponent[color]);
+    MCTSNode root(CompactMove(), nullptr, opponent[color]);
     auto start = chrono::steady_clock::now();
 
     while (chrono::duration<double>(chrono::steady_clock::now() - start).count() < time_limit) {
@@ -550,7 +885,7 @@ pair<Move, double> SearchEngine::search_root(bool& found_move) {
     }
     if (best == nullptr) {
         found_move = false;
-        return {Move(), 0.0};
+        return {CompactMove(), 0.0};
     }
     found_move = true;
     return {best->move, best->wins / best->visits};
@@ -577,14 +912,14 @@ MCTSNode* SearchEngine::select(MCTSNode* node, int& moves_made) {
 MCTSNode* SearchEngine::expand(MCTSNode* node, int& moves_made) {
     int to_move = opponent[node->player];
     if (!node->expanded) {
-        node->untried = order_moves(game_state.get_possible_moves(to_move));
+        node->untried = flatten_moves(game_state.get_possible_moves(to_move));
         node->expanded = true;
     }
     if (node->untried.empty()) {
         return node;
     }
     int index = rand() % node->untried.size();
-    Move move = node->untried[index];
+    CompactMove move = node->untried[index];
     node->untried.erase(node->untried.begin() + index);
     game_state.make_move(move, to_move);
     ++moves_made;
@@ -596,7 +931,7 @@ double SearchEngine::rollout(int player) {
     int moves_made = 0;
     double result = -1.0;
     for (int step = 0; step < rollout_limit; ++step) {
-        vector<Move> moves = order_moves(game_state.get_possible_moves(player));
+        vector<CompactMove> moves = flatten_moves(game_state.get_possible_moves(player));
         if (moves.empty()) {
             result = player == color ? 0.0 : 1.0;
             break;
@@ -606,7 +941,7 @@ double SearchEngine::rollout(int player) {
         player = opponent[player];
     }
     if (result < 0.0) {
-        result = 1.0 / (1.0 + exp(-evaluator.deep_evaluate()));
+        result = 1.0 / (1.0 + exp(-evaluator.evaluate()));
     }
     for (int i = 0; i < moves_made; ++i) {
         game_state.undo_move();
@@ -622,39 +957,19 @@ void SearchEngine::backpropagate(MCTSNode* node, double result) {
     }
 }
 
-vector<Move> SearchEngine::order_moves(const vector<vector<Move>>& moves) {
-    return flatten_moves(moves);
-}
-
-vector<Move> SearchEngine::flatten_moves(const vector<vector<Move>>& moves) {
-    vector<Move> flattened;
-    for (const vector<Move>& piece_moves : moves) {
+vector<CompactMove> flatten_moves(
+    const BoardOptimized::MoveGroups& moves) {
+    vector<CompactMove> flattened;
+    for (const vector<CompactMove>& piece_moves : moves) {
         flattened.insert(flattened.end(), piece_moves.begin(), piece_moves.end());
     }
     return flattened;
 }
 
-IterativeDeepening::IterativeDeepening(SearchEngine& search_engine, int max_depth)
-    : search_engine(search_engine), max_depth(max_depth), current_depth(0),
-      has_best_move(false), best_score(-numeric_limits<double>::infinity()) {}
-
-pair<Move, double> IterativeDeepening::search(int max_depth, bool& found_move) {
-    this->max_depth = max_depth;
-    current_depth = max_depth;
-    auto result = search_engine.search_root(found_move);
-    best_move = result.first;
-    best_score = result.second;
-    has_best_move = found_move;
-    search_history.push_back({current_depth, {best_move, best_score}});
-    return result;
-}
-
 StudentAI::StudentAI(int col, int row, int p)
-    : AI(col, row, p), board(col, row, p), game_state(col, row, p), color(2),
+    : AI(col, row, p), game_state(col, row, p), color(2),
       opponent{0, 2, 1}, depth(8), evaluator(game_state, color),
-      search_engine(game_state, evaluator, position_cache, color),
-      iterative_deepening(search_engine, depth) {
-    board.initializeGame();
+      search_engine(game_state, evaluator, color) {
     player = color;
 }
 
@@ -667,12 +982,11 @@ Move StudentAI::GetMove(Move move) {
         search_engine.color = color;
     }
     search_engine.color = color;
-    iterative_deepening.max_depth = depth;
     bool found_move = false;
-    auto result = iterative_deepening.search(depth, found_move);
+    auto result = search_engine.search_root(found_move);
     if (!found_move) {
         throw runtime_error("No legal move is available");
     }
     game_state.make_move(result.first, color);
-    return result.first;
+    return game_state.to_instructor_move(result.first);
 }
