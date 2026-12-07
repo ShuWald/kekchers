@@ -4,6 +4,443 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
+
+namespace {
+
+const std::array<std::pair<int, int>, 4> kDirections = {{
+    {-1, -1}, {-1, 1}, {1, -1}, {1, 1},
+}};
+const std::array<int, 4> kWhiteOrder = {{0, 1, 2, 3}};
+const std::array<int, 4> kBlackOrder = {{2, 3, 0, 1}};
+
+const std::array<int, 4>& directionOrder(char side) {
+    if (side == 'W') {
+        return kWhiteOrder;
+    }
+    if (side == 'B') {
+        return kBlackOrder;
+    }
+    throw std::invalid_argument("side must be W or B");
+}
+
+int directionCount(char side, bool king) {
+    directionOrder(side);
+    return king ? 4 : 2;
+}
+
+} // namespace
+
+BoardOptimized::BoardOptimized(int rows, int cols, int piecesPerSide, int parity)
+    : crown_ends_chain(true), kings_(0), rows_(rows), cols_(cols), squares_(0),
+      parity_(0), flipV_(false), mirror_(false), white_(0), black_(0), full_(0),
+      bitRow_(), bitCol_(), neighbor_(), crown_() {
+    if (rows <= 0 || cols <= 0) {
+        throw std::invalid_argument("board dimensions must be positive");
+    }
+
+    squares_ = (rows_ * cols_ + 1) / 2;
+    if (squares_ > 64) {
+        throw std::invalid_argument("board has more than 64 playable squares");
+    }
+    full_ = squares_ == 64 ? ~Mask(0) : (Mask(1) << squares_) - 1;
+    pickTransform(parity);
+    initializeCoordinates();
+    initializeBoard(piecesPerSide);
+}
+
+BoardOptimized BoardOptimized::fromPieces(
+    int rows, int cols, const std::vector<Piece>& pieces, int parity) {
+    BoardOptimized board(rows, cols, 0, parity);
+    for (const Piece& piece : pieces) {
+        if (piece.color != 'W' && piece.color != 'B') {
+            throw std::invalid_argument("piece color must be W or B");
+        }
+        const Mask pieceBit = board.bit(piece.row, piece.col);
+        if ((board.white_ | board.black_) & pieceBit) {
+            throw std::invalid_argument("two pieces occupy the same square");
+        }
+        if (piece.color == 'W') {
+            board.white_ |= pieceBit;
+        } else {
+            board.black_ |= pieceBit;
+        }
+        if (piece.king) {
+            board.kings_ |= pieceBit;
+        }
+    }
+    return board;
+}
+
+int BoardOptimized::rows() const { return rows_; }
+int BoardOptimized::cols() const { return cols_; }
+int BoardOptimized::parity() const { return parity_; }
+BoardOptimized::Mask BoardOptimized::white() const { return white_; }
+BoardOptimized::Mask BoardOptimized::black() const { return black_; }
+BoardOptimized::Mask BoardOptimized::full() const { return full_; }
+
+const std::vector<BoardOptimized::Square>& BoardOptimized::coord() const {
+    return coord_;
+}
+
+BoardOptimized::Mask BoardOptimized::bit(int row, int col) const {
+    if (row < 0 || row >= rows_ || col < 0 || col >= cols_) {
+        throw std::invalid_argument("square is outside the board");
+    }
+    const int index = index_[row][col];
+    if (index < 0) {
+        throw std::invalid_argument("square is not playable");
+    }
+    return Mask(1) << index;
+}
+
+std::pair<BoardOptimized::Mask, BoardOptimized::Mask>
+BoardOptimized::edgeMasks() const {
+    Mask left = 0;
+    Mask right = 0;
+    for (int square = 0; square < squares_; ++square) {
+        if (bitCol_[square] == 0) {
+            left |= Mask(1) << square;
+        }
+        if (bitCol_[square] == cols_ - 1) {
+            right |= Mask(1) << square;
+        }
+    }
+    return std::make_pair(left, right);
+}
+
+BoardOptimized::Mask BoardOptimized::movement(Mask pieces, bool king) const {
+    Mask destinations = shiftBitLayout(pieces, -1);
+    if (king) {
+        destinations |= shiftBitLayout(pieces, 1);
+    }
+    return destinations;
+}
+
+BoardOptimized::Mask BoardOptimized::captureLandings(
+    Mask kings, Mask enemies, char side, bool useEnemies) const {
+    const std::pair<Mask, Mask> sideMasks = sides(side, enemies, useEnemies);
+    const Mask own = sideMasks.first;
+    const Mask opposing = sideMasks.second;
+    const Mask occupied = own | opposing;
+    Mask result = 0;
+    Mask sources = own;
+    while (sources) {
+        const int source = popLowest(sources);
+        const bool isKing = (kings & (Mask(1) << source)) != 0;
+        const std::array<int, 4>& order = directionOrder(side);
+        for (int i = 0; i < directionCount(side, isKing); ++i) {
+            const int jumped = neighbor_[order[i]][source];
+            if (jumped < 0 || !(opposing & (Mask(1) << jumped))) {
+                continue;
+            }
+            const int landing = neighbor_[order[i]][jumped];
+            if (landing >= 0 && !(occupied & (Mask(1) << landing))) {
+                result |= Mask(1) << landing;
+            }
+        }
+    }
+    return result;
+}
+
+BoardOptimized::Mask BoardOptimized::capturers(
+    Mask kings, Mask enemies, char side, bool useEnemies) const {
+    const std::pair<Mask, Mask> sideMasks = sides(side, enemies, useEnemies);
+    const Mask own = sideMasks.first;
+    const Mask opposing = sideMasks.second;
+    const Mask occupied = own | opposing;
+    Mask result = 0;
+    Mask sources = own;
+    while (sources) {
+        const int source = popLowest(sources);
+        const bool isKing = (kings & (Mask(1) << source)) != 0;
+        const std::array<int, 4>& order = directionOrder(side);
+        for (int i = 0; i < directionCount(side, isKing); ++i) {
+            const int jumped = neighbor_[order[i]][source];
+            if (jumped < 0 || !(opposing & (Mask(1) << jumped))) {
+                continue;
+            }
+            const int landing = neighbor_[order[i]][jumped];
+            if (landing >= 0 && !(occupied & (Mask(1) << landing))) {
+                result |= Mask(1) << source;
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+BoardOptimized::Mask BoardOptimized::allPossibleMoves(
+    Mask kings, Mask enemies, char side, bool useEnemies) const {
+    const Mask captures = captureLandings(kings, enemies, side, useEnemies);
+    if (captures) {
+        return captures;
+    }
+
+    const std::pair<Mask, Mask> sideMasks = sides(side, enemies, useEnemies);
+    const Mask own = sideMasks.first;
+    const Mask occupied = own | sideMasks.second;
+    Mask result = 0;
+    Mask sources = own;
+    while (sources) {
+        const int source = popLowest(sources);
+        const bool isKing = (kings & (Mask(1) << source)) != 0;
+        const std::array<int, 4>& order = directionOrder(side);
+        for (int i = 0; i < directionCount(side, isKing); ++i) {
+            const int target = neighbor_[order[i]][source];
+            if (target >= 0 && !(occupied & (Mask(1) << target))) {
+                result |= Mask(1) << target;
+            }
+        }
+    }
+    return result;
+}
+
+BoardOptimized::MoveGroups BoardOptimized::getAllPossibleMoves(
+    Mask kings, Mask enemies, char side, bool useEnemies) const {
+    const std::pair<Mask, Mask> sideMasks = sides(side, enemies, useEnemies);
+    const Mask own = sideMasks.first;
+    const Mask opposing = sideMasks.second;
+    const Mask occupied = own | opposing;
+    const Mask kingPieces = own & kings;
+    const Mask jumpers = capturers(kings, opposing, side, true);
+    MoveGroups groups;
+
+    for (int source : scanOrder_) {
+        const Mask sourceBit = Mask(1) << source;
+        if (!(own & sourceBit)) {
+            continue;
+        }
+        if (jumpers) {
+            if (!(jumpers & sourceBit)) {
+                continue;
+            }
+            std::vector<int> path(1, source);
+            std::vector<std::vector<int>> paths;
+            captureChains(
+                source, (kingPieces & sourceBit) != 0, opposing,
+                occupied & ~sourceBit, path, paths, side);
+            std::vector<Move> group;
+            group.reserve(paths.size());
+            for (const std::vector<int>& squares : paths) {
+                group.push_back(makeMove(squares));
+            }
+            groups.push_back(std::move(group));
+        } else {
+            std::vector<Move> group;
+            const bool isKing = (kingPieces & sourceBit) != 0;
+            const std::array<int, 4>& order = directionOrder(side);
+            for (int i = 0; i < directionCount(side, isKing); ++i) {
+                const int target = neighbor_[order[i]][source];
+                if (target >= 0 && !(occupied & (Mask(1) << target))) {
+                    std::vector<int> path;
+                    path.push_back(source);
+                    path.push_back(target);
+                    group.push_back(makeMove(path));
+                }
+            }
+            if (!group.empty()) {
+                groups.push_back(std::move(group));
+            }
+        }
+    }
+    return groups;
+}
+
+int BoardOptimized::popLowest(Mask& mask) {
+    int index = 0;
+    while ((mask & Mask(1)) == 0) {
+        mask >>= 1;
+        ++index;
+    }
+    mask &= mask - 1;
+    return index;
+}
+
+void BoardOptimized::pickTransform(int requestedParity) {
+    parity_ = requestedParity < 0 ? (rows_ - 1) % 2 : requestedParity;
+    if (parity_ != 0 && parity_ != 1) {
+        throw std::invalid_argument("parity must be 0, 1, or -1");
+    }
+
+    const std::pair<bool, bool> transforms[] = {
+        std::make_pair(false, false), std::make_pair(false, true),
+        std::make_pair(true, false), std::make_pair(true, true)};
+    bool found = false;
+    for (std::size_t i = 0; i < sizeof(transforms) / sizeof(transforms[0]); ++i) {
+        const bool flip = transforms[i].first;
+        const bool mirror = transforms[i].second;
+        const int adjusted =
+            parity_ + (flip ? rows_ - 1 : 0) + (mirror ? cols_ - 1 : 0);
+        if (adjusted % 2 == 0) {
+            flipV_ = flip;
+            mirror_ = mirror;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        throw std::invalid_argument(
+            "playable-square parity cannot be represented on this board");
+    }
+}
+
+void BoardOptimized::initializeCoordinates() {
+    index_.assign(rows_, std::vector<int>(cols_, -1));
+    for (std::size_t i = 0; i < neighbor_.size(); ++i) {
+        neighbor_[i].fill(-1);
+    }
+
+    for (int bitRow = 0; bitRow < rows_; ++bitRow) {
+        for (int bitCol = 0; bitCol < cols_; ++bitCol) {
+            if ((bitRow + bitCol) % 2 != 0) {
+                continue;
+            }
+            const int square = static_cast<int>(coord_.size());
+            const Square coordinate = {
+                flipV_ ? rows_ - 1 - bitRow : bitRow,
+                mirror_ ? cols_ - 1 - bitCol : bitCol};
+            coord_.push_back(coordinate);
+            index_[coordinate.row][coordinate.col] = square;
+            bitRow_[square] = bitRow;
+            bitCol_[square] = bitCol;
+        }
+    }
+    if (static_cast<int>(coord_.size()) != squares_) {
+        throw std::logic_error("internal square count does not match board");
+    }
+
+    for (int square = 0; square < squares_; ++square) {
+        const Square coordinate = coord_[square];
+        for (int direction = 0; direction < 4; ++direction) {
+            const std::pair<int, int>& delta = kDirections[direction];
+            const int row = coordinate.row + delta.first;
+            const int col = coordinate.col + delta.second;
+            if (row >= 0 && row < rows_ && col >= 0 && col < cols_) {
+                neighbor_[direction][square] = index_[row][col];
+            }
+        }
+    }
+
+    scanOrder_.resize(squares_);
+    for (int square = 0; square < squares_; ++square) {
+        scanOrder_[square] = square;
+    }
+    std::sort(scanOrder_.begin(), scanOrder_.end(),
+              [this](int left, int right) {
+                  const Square& a = coord_[left];
+                  const Square& b = coord_[right];
+                  return a.row == b.row ? a.col < b.col : a.row < b.row;
+              });
+
+    for (int square = 0; square < squares_; ++square) {
+        const Square& coordinate = coord_[square];
+        if (coordinate.row == 0) {
+            crown_[0] |= Mask(1) << square;
+        }
+        if (coordinate.row == rows_ - 1) {
+            crown_[1] |= Mask(1) << square;
+        }
+    }
+}
+
+void BoardOptimized::initializeBoard(int piecesPerSide) {
+    if (piecesPerSide < 0) {
+        throw std::invalid_argument("pieces per side cannot be negative");
+    }
+    const int pieces = std::min(piecesPerSide * (cols_ / 2), squares_);
+    const Mask low = pieces == 64 ? ~Mask(0) : (Mask(1) << pieces) - 1;
+    const int shift = squares_ - pieces;
+    const Mask high = shift == 64 ? 0 : (low << shift) & full_;
+    white_ = flipV_ ? low : high;
+    const Mask black = flipV_ ? high : low;
+    black_ = black & ~white_;
+}
+
+BoardOptimized::Mask BoardOptimized::shiftBitLayout(
+    Mask pieces, int rowDirection) const {
+    Mask result = 0;
+    while (pieces) {
+        const int source = popLowest(pieces);
+        const int targetRow = bitRow_[source] + rowDirection;
+        const int colDirections[] = {-1, 1};
+        for (int i = 0; i < 2; ++i) {
+            const int targetCol = bitCol_[source] + colDirections[i];
+            if (targetRow < 0 || targetRow >= rows_ ||
+                targetCol < 0 || targetCol >= cols_ ||
+                (targetRow + targetCol) % 2 != 0) {
+                continue;
+            }
+            const int mappedRow = flipV_ ? rows_ - 1 - targetRow : targetRow;
+            const int mappedCol = mirror_ ? cols_ - 1 - targetCol : targetCol;
+            const int target = index_[mappedRow][mappedCol];
+            if (target >= 0) {
+                result |= Mask(1) << target;
+            }
+        }
+    }
+    return result;
+}
+
+std::pair<BoardOptimized::Mask, BoardOptimized::Mask>
+BoardOptimized::sides(char side, Mask enemies, bool useEnemies) const {
+    if (side != 'W' && side != 'B') {
+        throw std::invalid_argument("side must be W or B");
+    }
+    const Mask own = side == 'W' ? white_ : black_;
+    const Mask opposing =
+        useEnemies ? enemies : (side == 'W' ? black_ : white_);
+    return std::make_pair(own, opposing);
+}
+
+BoardOptimized::Mask BoardOptimized::crownMask(char side) const {
+    return crown_[side == 'W' ? 0 : 1];
+}
+
+Move BoardOptimized::makeMove(const std::vector<int>& path) const {
+    Move move;
+    move.seq.reserve(path.size());
+    for (int square : path) {
+        const Square& coordinate = coord_[square];
+        move.seq.push_back(Position(coordinate.row, coordinate.col));
+    }
+    return move;
+}
+
+void BoardOptimized::captureChains(
+    int square, bool king, Mask enemies, Mask occupied,
+    std::vector<int>& path, std::vector<std::vector<int>>& output,
+    char side) const {
+    bool extended = false;
+    const std::array<int, 4>& order = directionOrder(side);
+    for (int i = 0; i < directionCount(side, king); ++i) {
+        const int direction = order[i];
+        const int jumped = neighbor_[direction][square];
+        if (jumped < 0 || !(enemies & (Mask(1) << jumped))) {
+            continue;
+        }
+        const int landing = neighbor_[direction][jumped];
+        if (landing < 0 || (occupied & (Mask(1) << landing))) {
+            continue;
+        }
+
+        extended = true;
+        path.push_back(landing);
+        const bool crowned =
+            !king && (crownMask(side) & (Mask(1) << landing));
+        if (crowned && crown_ends_chain) {
+            output.push_back(path);
+        } else {
+            captureChains(
+                landing, king || crowned, enemies & ~(Mask(1) << jumped),
+                occupied, path, output, side);
+        }
+        path.pop_back();
+    }
+    if (!extended && path.size() > 1) {
+        output.push_back(path);
+    }
+}
 
 GameState::GameState(int col, int row, int p) : board(col, row, p) {
     board.initializeGame();
@@ -25,13 +462,10 @@ Board& GameState::get_board() {
     return board;
 }
 
-//PositionCache::PositionCache() {}
-
 Evaluator::Evaluator(GameState& game_state, int color)
     : game_state(game_state), color(color) {}
 
 double Evaluator::evaluate() {
-    // Need to update logic
     const string my_color = color == 1 ? "B" : "W";
     double score = 0.0;
     Board& current_board = game_state.get_board();
@@ -48,29 +482,22 @@ double Evaluator::evaluate() {
 }
 
 double Evaluator::cheap_evaluate() {
-    // Quick evaluation for non-leaf nodes
-    // Used to sort nodes to make pruning more likely
     return 0.0;
 }
 
 double Evaluator::deep_evaluate(double cheap_score) {
-    // Deeper evaluation at leaf nodes to fully evaluate position
-    // Future optimization: reuse cheap_score
     (void)cheap_score;
     return evaluate();
 }
 
 double Evaluator::evaluate_material() {
-    // What evaluate() currently does
     return 0.0;
 }
 
 double Evaluator::evaluate_win() {
-    // Desperately needed
     return 0.0;
 }
 
-// A bunch of other possible evaluation functions we could use in the future
 double Evaluator::evaluate_advancement() { return 0.0; }
 double Evaluator::evaluate_center_control() { return 0.0; }
 double Evaluator::evaluate_mobility() { return 0.0; }
@@ -82,7 +509,6 @@ MCTSNode::MCTSNode(const Move& move, MCTSNode* parent, int player)
       visits(0), wins(0.0) {}
 
 double MCTSNode::uct(double exploration) const {
-    // Exploitation (average reward) + exploration (bonus for rarely visited nodes)
     return wins / visits +
            exploration * sqrt(log(static_cast<double>(parent->visits)) / visits);
 }
@@ -97,9 +523,7 @@ SearchEngine::SearchEngine(GameState& game_state, Evaluator& evaluator,
 }
 
 pair<Move, double> SearchEngine::search_root(bool& found_move) {
-    // MCTS: repeat selection, expansion, simulation, backpropagation until time runs out
     node_count = 0;
-    // Root is the position after the opponent's last move, so the opponent "moved into" it
     MCTSNode root(Move(), nullptr, opponent[color]);
     auto start = chrono::steady_clock::now();
 
@@ -110,17 +534,14 @@ pair<Move, double> SearchEngine::search_root(bool& found_move) {
         node = expand(node, moves_made);
         double result = rollout(opponent[node->player]);
         backpropagate(node, result);
-        // Return the board to the real position
         for (int i = 0; i < moves_made; ++i) {
             game_state.undo_move();
         }
-        // Only one legal move: no need to keep searching
         if (root.expanded && root.untried.empty() && root.children.size() == 1) {
             break;
         }
     }
 
-    // Choose the most-visited child (more robust than highest average)
     MCTSNode* best = nullptr;
     for (auto& child : root.children) {
         if (best == nullptr || child->visits > best->visits) {
@@ -136,7 +557,6 @@ pair<Move, double> SearchEngine::search_root(bool& found_move) {
 }
 
 MCTSNode* SearchEngine::select(MCTSNode* node, int& moves_made) {
-    // Walk down while the node is fully expanded, picking the best UCT child
     while (node->expanded && node->untried.empty() && !node->children.empty()) {
         MCTSNode* best = nullptr;
         double best_score = -numeric_limits<double>::infinity();
@@ -155,14 +575,13 @@ MCTSNode* SearchEngine::select(MCTSNode* node, int& moves_made) {
 }
 
 MCTSNode* SearchEngine::expand(MCTSNode* node, int& moves_made) {
-    // Add one new child for an untried move
     int to_move = opponent[node->player];
     if (!node->expanded) {
         node->untried = order_moves(game_state.get_possible_moves(to_move));
         node->expanded = true;
     }
     if (node->untried.empty()) {
-        return node; // terminal position
+        return node;
     }
     int index = rand() % node->untried.size();
     Move move = node->untried[index];
@@ -174,13 +593,11 @@ MCTSNode* SearchEngine::expand(MCTSNode* node, int& moves_made) {
 }
 
 double SearchEngine::rollout(int player) {
-    // Play random moves, then score the position; returns a value in [0, 1] for `color`
     int moves_made = 0;
     double result = -1.0;
     for (int step = 0; step < rollout_limit; ++step) {
         vector<Move> moves = order_moves(game_state.get_possible_moves(player));
         if (moves.empty()) {
-            // Side to move has no moves and loses
             result = player == color ? 0.0 : 1.0;
             break;
         }
@@ -189,7 +606,6 @@ double SearchEngine::rollout(int player) {
         player = opponent[player];
     }
     if (result < 0.0) {
-        // Map material lead to (0, 1): equal = 0.5
         result = 1.0 / (1.0 + exp(-evaluator.deep_evaluate()));
     }
     for (int i = 0; i < moves_made; ++i) {
@@ -199,7 +615,6 @@ double SearchEngine::rollout(int player) {
 }
 
 void SearchEngine::backpropagate(MCTSNode* node, double result) {
-    // Credit each node from the perspective of the player who moved into it
     while (node != nullptr) {
         ++node->visits;
         node->wins += node->player == color ? result : 1.0 - result;
@@ -207,12 +622,10 @@ void SearchEngine::backpropagate(MCTSNode* node, double result) {
     }
 }
 
-// Improve search by ordering moves based on cheap evaluation/heuristics
 vector<Move> SearchEngine::order_moves(const vector<vector<Move>>& moves) {
     return flatten_moves(moves);
 }
 
-// Convert moves to a list for easier sorting (order_moves)
 vector<Move> SearchEngine::flatten_moves(const vector<vector<Move>>& moves) {
     vector<Move> flattened;
     for (const vector<Move>& piece_moves : moves) {
@@ -225,38 +638,16 @@ IterativeDeepening::IterativeDeepening(SearchEngine& search_engine, int max_dept
     : search_engine(search_engine), max_depth(max_depth), current_depth(0),
       has_best_move(false), best_score(-numeric_limits<double>::infinity()) {}
 
-// For now literally just a pass through function
 pair<Move, double> IterativeDeepening::search(int max_depth, bool& found_move) {
     this->max_depth = max_depth;
     current_depth = max_depth;
-
-    // Pass through to the MCTS search root
     auto result = search_engine.search_root(found_move);
     best_move = result.first;
     best_score = result.second;
     has_best_move = found_move;
-
-    // Stores the best move and scores for depths (pass through for now)
     search_history.push_back({current_depth, {best_move, best_score}});
     return result;
 }
-
-BetterBoard::BetterBoard(int col, int row, Board* source) : col(col), row(row) {
-    if (source == nullptr) {
-        board.assign(row, vector<int>(col, 0));
-    } else {
-        to_board(*source);
-    }
-    // Later optimization (would require appropriate move-inference)
-    // self.board = [[0 for _ in range((col + 1) // 2)] for _ in range(row)]
-}
-
-void BetterBoard::to_board(Board& source) {
-    // Convert Board to BetterBoard
-    (void)source;
-}
-
-BoardOptimized::BoardOptimized(int col, int row, int p) : col(col), row(row), p(p) {}
 
 StudentAI::StudentAI(int col, int row, int p)
     : AI(col, row, p), board(col, row, p), game_state(col, row, p), color(2),
