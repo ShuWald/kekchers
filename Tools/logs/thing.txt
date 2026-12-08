@@ -1,0 +1,51 @@
+tmux new-session -d -s checkers 'bash launch.sh'
+
+tmux attach -t checkers
+
+./stop_batch.sh run_id
+
+
+
+
+Exploration = 1.4 or 1.5 -> Consistently >= 3-4 ties
+
+
+7.5 Time, 65 Rollback
+========== FINAL STATISTICS ==========
+Total games:       50
+Player 1 wins:     47
+Player 2 wins:     0
+Ties:              3
+Unknown/Failed:    0
+Player 1 win rate: 94.00%
+Player 2 win rate: 0.00%
+Draw rate:         6.00%
+Average runtime:   165.933 seconds
+Total runtime:     8296.656 seconds
+
+
+10 Time, 80 Rollback
+========== FINAL STATISTICS ==========
+Total games:       50
+Player 1 wins:     49
+Player 2 wins:     0
+Ties:              1
+Unknown/Failed:    0
+Player 1 win rate: 98.00%
+Player 2 win rate: 0.00%
+Draw rate:         2.00%
+Average runtime:   215.347 seconds
+Total runtime:     10767.340 seconds
+
+12.5 Time, 100 Rollback
+========== FINAL STATISTICS ==========
+Total games:       50
+Player 1 wins:     49
+Player 2 wins:     0
+Ties:              1
+Unknown/Failed:    0
+Player 1 win rate: 98.00%
+Player 2 win rate: 0.00%
+Draw rate:         2.00%
+Average runtime:   264.379 seconds
+Total runtime:     13218.966 seconds
